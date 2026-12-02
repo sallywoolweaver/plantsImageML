@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 import json
-import os
 from pathlib import Path
-from PIL import Image
 import shutil
 
-def polygon_to_bbox(points):
-    xs = [p[0] for p in points]
-    ys = [p[1] for p in points]
-    return min(xs), min(ys), max(xs), max(ys)
+from yolo_labels import yolo_label_lines
 
 def convert_masks_to_yolo(masks_json, images_root, out_root="plants_yolo_dataset", train_ratio=0.8):
     masks_json = Path(masks_json)
@@ -18,9 +13,14 @@ def convert_masks_to_yolo(masks_json, images_root, out_root="plants_yolo_dataset
     with open(masks_json, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    images_data = data.get("images", [])
-    if not images_data:
-        print("No 'images' entries found in masks.json")
+    entries_by_filename = {}
+    for entry in data.get("images", [data]):
+        reference_image = entry.get("reference_image")
+        if reference_image and entry.get("polygons"):
+            # Older versions could append duplicate entries for the same image.
+            entries_by_filename[Path(reference_image).name] = entry
+    if not entries_by_filename:
+        print("No image masks found in masks.json")
         return
 
     # Make YOLO folders
@@ -31,18 +31,15 @@ def convert_masks_to_yolo(masks_json, images_root, out_root="plants_yolo_dataset
     for p in [img_train, img_val, lbl_train, lbl_val]:
         p.mkdir(parents=True, exist_ok=True)
 
-    total = len(images_data)
+    # YOLO can reuse cached coordinates when the replacement labels have the same size.
+    for split in (lbl_train, lbl_val):
+        split.with_suffix(".cache").unlink(missing_ok=True)
+
+    total = len(entries_by_filename)
     train_cut = int(total * train_ratio)
     print(f"Total images: {total}. Train: {train_cut}, Val: {total - train_cut}")
 
-    for idx, entry in enumerate(images_data):
-        ref_path_str = entry.get("reference_image")
-        polygons = entry.get("polygons", [])
-        if not ref_path_str or not polygons:
-            continue
-
-        # Get just the filename (ignore Windows path)
-        filename = os.path.basename(ref_path_str)
+    for idx, (filename, entry) in enumerate(entries_by_filename.items()):
         img_path = images_root / filename
 
         if not img_path.exists():
@@ -53,43 +50,19 @@ def convert_masks_to_yolo(masks_json, images_root, out_root="plants_yolo_dataset
         if idx < train_cut:
             img_out_dir = img_train
             lbl_out_dir = lbl_train
+            previous_img_dir = img_val
+            previous_lbl_dir = lbl_val
             split_name = "train"
         else:
             img_out_dir = img_val
             lbl_out_dir = lbl_val
+            previous_img_dir = img_train
+            previous_lbl_dir = lbl_train
             split_name = "val"
-
-        # Open image to get size
-        with Image.open(img_path) as im:
-            W, H = im.size
 
         stem = img_path.stem
         label_path = lbl_out_dir / f"{stem}.txt"
-
-        lines = []
-        for poly in polygons:
-            plant_id = poly.get("plant_id")
-            if plant_id is None:
-                continue
-
-            # Class IDs: Plant 1→0, Plant 2→1, Plant 3→2
-            cls = int(plant_id) - 1
-
-            pts = poly["points"]
-            x_min, y_min, x_max, y_max = polygon_to_bbox(pts)
-
-            xc = ((x_min + x_max) / 2.0) / W
-            yc = ((y_min + y_max) / 2.0) / H
-            w  = (x_max - x_min) / W
-            h  = (y_max - y_min) / H
-
-            # Clamp
-            xc = max(0.0, min(1.0, xc))
-            yc = max(0.0, min(1.0, yc))
-            w  = max(0.0, min(1.0, w))
-            h  = max(0.0, min(1.0, h))
-
-            lines.append(f"{cls} {xc:.6f} {yc:.6f} {w:.6f} {h:.6f}")
+        lines = yolo_label_lines(img_path, entry)
 
         if not lines:
             continue
@@ -100,6 +73,10 @@ def convert_masks_to_yolo(masks_json, images_root, out_root="plants_yolo_dataset
         with open(label_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
+        # Appending photos can move the split boundary on the next export.
+        (previous_img_dir / filename).unlink(missing_ok=True)
+        (previous_lbl_dir / label_path.name).unlink(missing_ok=True)
+
         print(f"[OK] {img_path} -> {label_path} ({split_name})")
 
     print("\n✔ Finished building plants_yolo_dataset")
@@ -107,7 +84,7 @@ def convert_masks_to_yolo(masks_json, images_root, out_root="plants_yolo_dataset
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("masks_json", help="masks.json from define_masks_v4")
+    ap.add_argument("masks_json", help="masks.json from define_masks.py")
     ap.add_argument("images_root", help="folder where the images actually live")
     ap.add_argument("--out_root", default="plants_yolo_dataset")
     ap.add_argument("--train_ratio", type=float, default=0.8)
