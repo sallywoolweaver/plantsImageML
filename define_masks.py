@@ -1,31 +1,38 @@
 #!/usr/bin/env python3
-# define_masks_v3.py
-#
-# Usage:
-#   Single image:
-#     python3 define_masks_v3.py /path/to/reference.jpg masks.json --plant_ids 1 2 3
-#
-#   Folder of images:
-#     python3 define_masks_v3.py /path/to/folder masks.json --plant_ids 1 2 3
-#
-# Controls (same as before):
-#   - Left click:   add vertex
-#   - Backspace:    undo last vertex
-#   - Esc:          reset current polygon
-#   - Enter:        finish polygon for this plant & move to the next
-#   - Q:            quit without saving current image (or whole session if at first image)
+"""Draw plant masks and save each polygon as it is completed.
+
+Run these commands in a desktop terminal from the folder containing this script.
+Replace raspberry_images with your photo folder or the path to one photo.
+Use . if the photos are in the same folder as the script.
+
+On the school server, activate the shared Python environment first.
+    source ~/Desktop/plants/.venv/bin/activate
+
+Start a new masks.json file
+    python3 define_masks.py raspberry_images masks.json --plant_ids 1 2 3
+
+Add to an existing masks.json or resume unfinished photos
+    python3 define_masks.py raspberry_images masks.json --plant_ids 1 2 3 --append
+
+Append mode skips plants already saved for each photo. Use a unique filename
+for each photo so the editor can match it to its saved masks.
+
+Left-click adds a vertex. Backspace undoes it. Esc clears the current polygon.
+Enter saves the polygon after at least three vertices and advances to the next
+plant. Press Q or close the window to stop. Completed polygons are saved.
+"""
 
 import argparse
 import json
 import os
 from datetime import datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
+import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.patches import Polygon
-import matplotlib.image as mpimg
-from PIL import Image, ExifTags
-import matplotlib
-matplotlib.use("TkAgg")
+from PIL import Image, ExifTags, ImageOps
 
 # ----------------- helpers for date/time -----------------
 
@@ -69,9 +76,6 @@ def load_existing_masks(masks_json_path):
       - old format: {"reference_image": ..., "polygons": [...]}
     Returns dictionary in unified form: {"images": [ ... ]}.
     """
-    if not os.path.exists(masks_json_path):
-        return {"images": []}
-
     with open(masks_json_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
@@ -81,25 +85,34 @@ def load_existing_masks(masks_json_path):
 
     # Old single-image format → convert
     if isinstance(data, dict) and "reference_image" in data and "polygons" in data:
-        img_entry = {
-            "reference_image": data["reference_image"],
-            # date was not stored before; leave as None or omit
-            "date": data.get("date", None),
-            "polygons": data["polygons"],
-        }
-        return {"images": [img_entry]}
+        return {"images": [data]}
 
-    # Unknown structure → wrap it so we don't crash
-    return {"images": []}
+    raise ValueError("Expected a mask file with image entries and polygons.")
+
+
+def save_masks(path, data):
+    """Replace the JSON only after the complete new version has been written."""
+    with NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+    ) as draft:
+        draft_path = Path(draft.name)
+        try:
+            json.dump(data, draft, indent=2)
+            draft.write("\n")
+            draft.flush()
+            draft.close()
+            draft_path.replace(path)
+        finally:
+            draft_path.unlink(missing_ok=True)
 
 # ----------------- interactive polygon drawing -----------------
 
-def draw_polygon_for_plant(ax, img, plant_id, fig):
+def draw_polygon_for_plant(ax, plant_id, fig):
     pts = []
     line, = ax.plot([], [], marker='o', linewidth=1, color='yellow')
     poly_patch = None
     ax.set_title(f"Draw polygon for plant_id={plant_id}. "
-                 f"Enter=finish, Backspace=undo, Esc=reset, Q=quit")
+                 f"Enter=save, Backspace=undo, Esc=reset, Q=quit")
 
     def redraw():
         nonlocal poly_patch
@@ -114,7 +127,7 @@ def draw_polygon_for_plant(ax, img, plant_id, fig):
         fig.canvas.draw_idle()
 
     def onclick(event):
-        if event.inaxes != ax:
+        if event.inaxes != ax or event.button != 1:
             return
         if event.xdata is None or event.ydata is None:
             return
@@ -140,15 +153,13 @@ def draw_polygon_for_plant(ax, img, plant_id, fig):
     cid1 = fig.canvas.mpl_connect('button_press_event', onclick)
     cid2 = fig.canvas.mpl_connect('key_press_event', onkey)
 
-    while not (finished["done"] or finished["cancel"]):
+    while plt.fignum_exists(fig.number) and not (finished["done"] or finished["cancel"]):
         plt.pause(0.05)
 
     fig.canvas.mpl_disconnect(cid1)
     fig.canvas.mpl_disconnect(cid2)
 
-    if finished["cancel"]:
-        return None
-    return pts if len(pts) >= 3 else None
+    return pts if finished["done"] else None
 
 # ----------------- main logic -----------------
 
@@ -161,69 +172,85 @@ def list_images_in_folder(folder):
     return files
 
 
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("reference_path", help="Path to a single image OR a folder of images")
-    ap.add_argument("masks_json", help="Output masks JSON (will append if exists)")
+    ap.add_argument("masks_json", type=Path, help="Output masks JSON file")
     ap.add_argument("--plant_ids", nargs='+', required=True, help="List of plant IDs, e.g. 1 2 3")
+    ap.add_argument("--append", action="store_true", help="Continue an existing masks JSON file")
     args = ap.parse_args()
 
-    # Determine if we got a file or a folder
+    if args.append:
+        try:
+            masks_data = load_existing_masks(args.masks_json)
+        except (OSError, ValueError) as error:
+            ap.error(f"Cannot continue {args.masks_json}: {error}")
+    else:
+        if args.masks_json.exists():
+            ap.error(f"{args.masks_json} already exists. Use --append to continue it or choose a new file.")
+        masks_data = {"images": []}
+
     if os.path.isdir(args.reference_path):
         image_paths = list_images_in_folder(args.reference_path)
         if not image_paths:
-            print("No images found in folder:", args.reference_path)
-            raise SystemExit(1)
+            ap.error(f"No images found in folder: {args.reference_path}")
     else:
         image_paths = [args.reference_path]
 
-    # Load existing masks.json (append mode)
-    masks_data = load_existing_masks(args.masks_json)
+    # Match by filename so masks copied from another machine can be resumed.
+    entries_by_filename = {
+        Path(entry["reference_image"]).name: entry for entry in masks_data["images"]
+    }
 
+    matplotlib.use("TkAgg")
     fig, ax = plt.subplots()
     plt.tight_layout()
 
     for img_idx, img_path in enumerate(image_paths, start=1):
         print(f"\n=== Image {img_idx}/{len(image_paths)}: {img_path} ===")
 
-        img = mpimg.imread(img_path)
+        filename = Path(img_path).name
+        entry = entries_by_filename.get(filename)
+        saved_ids = {str(poly["plant_id"]) for poly in entry["polygons"]} if entry else set()
+        plant_ids = [pid for pid in dict.fromkeys(args.plant_ids) if pid not in saved_ids]
+        if not plant_ids:
+            print("All requested plants are already saved.")
+            continue
+
+        with Image.open(img_path) as source:
+            img = ImageOps.exif_transpose(source).convert("RGB")
         ax.clear()
         ax.imshow(img)
         ax.set_axis_off()
         fig.canvas.draw_idle()
 
-        polygons = []
-        quit_entirely = False
+        for pid in plant_ids:
+            points = draw_polygon_for_plant(ax, pid, fig)
+            if points is None:
+                print("Annotation stopped. Completed polygons are already saved.")
+                plt.close(fig)
+                return
 
-        for pid in args.plant_ids:
-            poly = draw_polygon_for_plant(ax, img, pid, fig)
-            if poly is None:
-                print(f"Skipped plant_id={pid} on this image (no polygon or user quit).")
-                # If user hit Q on first plant, treat as "quit session"
-                if not polygons:
-                    quit_entirely = True
-                    break
-            else:
-                polygons.append({"plant_id": str(pid), "points": poly})
+            if entry is None:
+                entry = {
+                    "reference_image": img_path,
+                    "date": get_image_datetime(img_path),
+                    "polygons": [],
+                }
+                masks_data["images"].append(entry)
+            entry["polygons"].append({
+                "plant_id": pid,
+                "points": points,
+                "coordinate_space": "exif_transposed",
+            })
+            save_masks(args.masks_json, masks_data)
+            print(f"Saved Plant {pid} for {filename} to {args.masks_json}", flush=True)
 
-        if quit_entirely:
-            print("User requested quit. Stopping annotation.")
-            break
+    plt.close(fig)
+    print("\nAnnotation complete.")
 
-        if polygons:
-            date_str = get_image_datetime(img_path)
-            entry = {
-                "reference_image": img_path,
-                "date": date_str,
-                "polygons": polygons
-            }
-            masks_data["images"].append(entry)
-            print(f"Added {len(polygons)} polygons for image: {img_path}")
-        else:
-            print(f"No polygons saved for image: {img_path}")
 
-    # Save (append mode, preserving old + new)
-    with open(args.masks_json, "w", encoding="utf-8") as f:
-        json.dump(masks_data, f, indent=2)
-
-    print(f"\nSaved updated masks to {args.masks_json}")
+if __name__ == "__main__":
+    main()
